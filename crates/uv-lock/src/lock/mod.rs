@@ -989,11 +989,27 @@ impl<'a> LockedDependencyBuilder<'a> {
                         } else {
                             None
                         };
+                        // The lock can include a fallback index because lookahead requests
+                        // all of this package's extras together. If the requirement can apply
+                        // to that request, check the fallback when the selected extra conflicts
+                        // or the joint request changes the requirement's marker.
+                        let joint_marker = requirement
+                            .marker
+                            .simplify_extras(expected.provides_extra)
+                            .simplify_not_extras_with(|_| true);
+                        let conflicting_extra =
+                            selected_conflict.as_ref().and_then(ConflictItem::extra);
+                        let check_fallback = has_source_forks
+                            || (!joint_marker.is_false()
+                                && (joint_marker != requirement_marker
+                                    || conflicting_extra.is_some()));
                         source_marker = source_marker.and(sources.indexes.marker(
                             dependency,
                             (context, requirement_marker),
                             inherited,
                             group,
+                            &expected.lock.conflicts,
+                            check_fallback,
                         ));
                     }
                     if let Some(package_marker) = inherited {
@@ -1739,10 +1755,10 @@ struct ScopedIndexPin {
     /// The matching locked registry, if the lock still contains it.
     source: Option<Source>,
     marker: MarkerTree,
-    /// Also check the marker when the lock has only one source.
+    /// True for a declared conflict or when an omitted provider adds the first pin for this name.
     check_marker: bool,
     production: bool,
-    group: Option<ConflictItem>,
+    selector: Option<ConflictItem>,
 }
 
 impl DependencyIndexes {
@@ -1758,6 +1774,8 @@ impl DependencyIndexes {
         (context, request): (DependencyContext<'_>, MarkerTree),
         inherited: Option<MarkerTree>,
         group: Option<(&PackageName, &GroupName)>,
+        conflicts: &Conflicts,
+        check_fallback: bool,
     ) -> MarkerTree {
         let package = &dependency.id;
         let pins = self.pins.get(&package.name);
@@ -1766,9 +1784,15 @@ impl DependencyIndexes {
         let mut check_pins = false;
         let mut group_fallback = false;
         for pin in pins.into_iter().flatten() {
-            check_pins |= pin.check_marker || pin.group.is_some();
+            let selector = pin.selector.as_ref();
+            let pin_group = selector.filter(|item| item.group().is_some());
+            check_pins |= check_fallback
+                || (pin.check_marker && selector.is_none())
+                || (pin_group.is_some() && !conflicts.is_empty())
+                || (selector.and_then(ConflictItem::extra).is_some()
+                    && Self::splits(request, pin.marker));
             if pin.source.as_ref() == Some(&package.source) {
-                if let Some(pin_group) = &pin.group {
+                if let Some(pin_group) = pin_group {
                     group_fallback |= group.is_some_and(|group| pin_group.as_ref() == group.into());
 
                     // Overlapping conflicts can select a group's index before the
@@ -1785,8 +1809,7 @@ impl DependencyIndexes {
                 competing = competing.or(pin.marker);
             }
         }
-        // A group can expose a fallback on other platforms even with just one locked registry.
-        if !check_pins && pins.is_some() {
+        if !check_pins && !group_fallback && pins.is_some() {
             return MarkerTree::TRUE;
         }
         // An unscoped production pin can select an index for the whole fork before
@@ -5606,33 +5629,46 @@ impl Lock {
                 let requirement_marker = self.requires_python.simplify_markers(requirement_marker);
                 let candidates = self.packages_for_name(&requirement.name);
                 let pin_group = conflict.as_ref().filter(|item| item.group().is_some());
-                if !self.conflicts.is_empty()
-                    && !requirement_marker.is_false()
-                    && (pin_group.is_some()
-                        || conflict.is_none()
-                        || !candidates
-                            .iter()
-                            .map(|candidate| &candidate.id.source)
-                            .filter(|source| matches!(source, Source::Registry(_)))
-                            .all_equal())
+                let in_conflict = conflict.as_ref().is_some_and(|item| {
+                    self.conflicts
+                        .contains(item.package(), item.kind().as_ref())
+                });
+                let unscoped = group.is_none() && conflict.is_none();
+                let environment = requirement.marker.without_extras();
+                // A workspace package's locked index can come from lookahead, which
+                // requests all of that package's extras together. Keep pins that apply
+                // to the joint request even if no individual extra selects them.
+                // Group lookahead requests no extras.
+                let joint_extra_pin = (unscoped
+                    || (!in_conflict && conflict.as_ref().and_then(ConflictItem::extra).is_some()))
+                    && self.is_workspace_package(package)
+                    && requirement.marker != environment
+                    && !self
+                        .requires_python
+                        .simplify_markers(requirement.marker)
+                        .simplify_extras_with(|extra| {
+                            package.optional_dependencies.contains_key(extra)
+                        })
+                        .simplify_not_extras_with(|_| true)
+                        .is_false();
+                if joint_extra_pin
+                    || (!requirement_marker.is_false()
+                        && (conflict.is_none()
+                            || pin_group.is_some()
+                            || (in_conflict && !environment.is_true())
+                            || Self::has_source_forks(candidates)))
                 {
-                    let production = group.is_none()
-                        && conflict.is_none()
-                        && requirement.marker == requirement.marker.without_extras();
-                    let conflict = conflict.as_ref().filter(|item| {
-                        self.conflicts
-                            .contains(item.package(), item.kind().as_ref())
-                    });
+                    let production = unscoped && requirement.marker == environment;
                     let pin = ScopedIndexPin {
                         source: Self::matching_index(candidates, &requirement.source, root)?,
-                        marker: if conflict.is_some() {
+                        marker: if in_conflict {
                             requirement_marker
                         } else {
-                            requirement.marker.without_extras()
+                            environment
                         },
-                        check_marker: conflict.is_some(),
+                        check_marker: in_conflict,
                         production,
-                        group: pin_group.cloned(),
+                        selector: conflict.clone(),
                     };
                     indexes.pins.entry(requirement.name).or_default().push(pin);
                 } else if !marker_is_unreachable(&self.requires_python, requirement.marker) {
@@ -6554,7 +6590,10 @@ impl Lock {
             for package in &self.packages {
                 if matches!(package.id.source, Source::Registry(_))
                     && !implicit.contains(&package.id.source)
-                    && !indexes.pins.contains_key(&package.id.name)
+                    && indexes
+                        .pins
+                        .get(&package.id.name)
+                        .is_none_or(|pins| pins.iter().any(|pin| pin.check_marker))
                     && !indexes.no_sources.for_package(&package.id.name)
                 {
                     missing.insert(&package.id.name);
@@ -6590,9 +6629,9 @@ impl Lock {
                         let scoped = ScopedIndexPin {
                             source: Self::matching_index(candidates, &pin.source, root)?,
                             marker: self.requires_python.simplify_markers(marker),
-                            check_marker: true,
+                            check_marker: !indexes.pins.contains_key(&pin.name),
                             production: false,
-                            group: None,
+                            selector: None,
                         };
                         indexes
                             .pins
