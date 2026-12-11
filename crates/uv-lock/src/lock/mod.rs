@@ -21,7 +21,7 @@ use uv_cache_key::GitUpstreamUrl;
 use uv_configuration::{
     BuildOptions, Constraints, DependencyGroupsWithDefaults, DependencyModifierScope,
     DependencyModifiers, ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, Excludes,
-    ExtrasSpecificationWithDefaults, ForkStrategy, InstallTarget, NormalizedConstraints,
+    ExtrasSpecificationWithDefaults, ForkStrategy, InstallTarget, NoSources, NormalizedConstraints,
     NormalizedExcludes, NormalizedOverrideEntries, NormalizedRequirements, Override, Overrides,
     PackageOverride, Prerelease, PrereleaseMode, PrereleasePackage, ResolutionMode,
     ScopedOverrideSourceError, Upgrade,
@@ -945,11 +945,10 @@ impl<'a> LockedDependencyBuilder<'a> {
                 context.conflict_item(&expected.package.id.name, &expected.lock.conflicts);
             let candidates = expected.lock.packages_for_name(&requirement.name);
             let has_source_forks = Lock::has_source_forks(candidates);
-            let check_indexes = has_source_forks
-                && matches!(
-                    requirement.source,
-                    RequirementSource::Registry { index: None, .. }
-                );
+            let check_indexes = matches!(
+                requirement.source,
+                RequirementSource::Registry { index: None, .. }
+            );
             let mut covered_marker = MarkerTree::FALSE;
             for dependency in candidates {
                 let Some(mut source_marker) = expected.package_requirement_marker(
@@ -1706,19 +1705,31 @@ struct DependencySources<'lock> {
     package_markers: PackageMarkers<'lock>,
 }
 
+/// Lookahead visits each distinct request for a provider's extras separately.
+type RecursiveProviders<'lock> =
+    BTreeMap<(PackageName, Box<Path>, Box<[ExtraName]>), &'lock Package>;
+
 /// Index declarations shared across dependency sections.
 #[derive(Default)]
 struct DependencyIndexes {
     implicit: Option<FxHashSet<Source>>,
+    no_sources: NoSources,
+    /// An empty entry means a pin may apply but there are no conflict
+    /// markers to check for this package.
     pins: FxHashMap<PackageName, Vec<ScopedIndexPin>>,
     conditions: Vec<(PackageName, MarkerTree)>,
+    /// Lookahead can follow direct dependencies, including archives, to projects
+    /// that pin other packages. If a marker keeps a dependency or a requested
+    /// extra out of the lock, we can't rule out pins from that project.
+    missing_provider: bool,
 }
 
 struct ScopedIndexPin {
     /// The matching locked registry, if the lock still contains it.
     source: Option<Source>,
     marker: MarkerTree,
-    in_conflict: bool,
+    /// Also check the marker when the lock has only one source.
+    check_marker: bool,
     production: bool,
 }
 
@@ -1735,23 +1746,19 @@ impl DependencyIndexes {
         (context, request): (DependencyContext<'_>, MarkerTree),
     ) -> MarkerTree {
         let package = &dependency.id;
-        let Some(pins) = self.pins.get(&package.name) else {
-            return MarkerTree::TRUE;
-        };
-
+        let pins = self.pins.get(&package.name);
         let mut selected = MarkerTree::FALSE;
         let mut competing = MarkerTree::FALSE;
-        let mut has_conflict = false;
-        for pin in pins {
-            has_conflict |= pin.in_conflict;
+        let mut check_pins = false;
+        for pin in pins.into_iter().flatten() {
+            check_pins |= pin.check_marker;
             if pin.source.as_ref() == Some(&package.source) {
                 selected = selected.or(pin.marker);
             } else {
                 competing = competing.or(pin.marker);
             }
         }
-        // Without any conflicting selections, the package markers suffice.
-        if !has_conflict {
+        if !check_pins && pins.is_some() {
             return MarkerTree::TRUE;
         }
         // An unscoped production pin can select an index for the whole fork before
@@ -1764,7 +1771,8 @@ impl DependencyIndexes {
         {
             for fork in &dependency.fork_markers {
                 let mut active = pins
-                    .iter()
+                    .into_iter()
+                    .flatten()
                     .filter(|pin| !fork.pep508().is_disjoint(pin.marker));
                 if !fork.has_conflict_marker()
                     && !fork.pep508().is_disjoint(request)
@@ -1779,9 +1787,9 @@ impl DependencyIndexes {
                 }
             }
         }
-        // An omitted provider may have selected this registry. If no visible pin selects it,
-        // or it's available implicitly, exclude only environments where another pin applies.
-        if selected.is_false()
+        // A missing provider can supply a pin only if sources are enabled for
+        // this package. In that case, still exclude competing selections.
+        if (self.missing_provider && !self.no_sources.for_package(&package.name))
             || self
                 .implicit
                 .as_ref()
@@ -5362,10 +5370,12 @@ impl Lock {
         Ok(false)
     }
 
-    /// Return whether an exact locked source is reachable where its declaration applies.
+    /// Check whether a matching source is reachable in any environment covered
+    /// by the declaration and each given extra is active somewhere on that package.
     fn source_is_reachable(
         &self,
         requirement: &Requirement,
+        extras: &[ExtraName],
         package_markers: &PackageMarkers<'_>,
         root: &Path,
     ) -> Result<bool, LockError> {
@@ -5373,6 +5383,9 @@ impl Lock {
             if package_markers
                 .get(&package.id)
                 .is_some_and(|marker| !marker.and(requirement.marker).is_false())
+                && extras
+                    .iter()
+                    .all(|extra| package_markers.get_extra(&package.id, extra).is_some())
                 && package
                     .id
                     .source
@@ -5429,6 +5442,23 @@ impl Lock {
                     .collect()
             }
         }
+    }
+
+    fn matching_index(
+        candidates: &[Package],
+        source: &RequirementSource,
+        root: &Path,
+    ) -> Result<Option<Source>, LockError> {
+        for candidate in candidates {
+            if candidate
+                .id
+                .source
+                .satisfies_requirement_source(source, root)?
+            {
+                return Ok(Some(candidate.id.source.clone()));
+            }
+        }
+        Ok(None)
     }
 
     /// Collect direct declarations from reachable source-bearing packages.
@@ -5519,7 +5549,12 @@ impl Lock {
                 index, conflict, ..
             } = &requirement.source
             {
-                if index.is_none() {
+                // Git metadata retains the original index pin even if sources
+                // are now disabled for the dependency.
+                if index.is_none()
+                    || (matches!(package.id.source, Source::Git(..))
+                        && indexes.no_sources.for_package(&requirement.name))
+                {
                     continue;
                 }
                 let requirement_marker = self.requires_python.simplify_markers(requirement_marker);
@@ -5539,32 +5574,38 @@ impl Lock {
                         self.conflicts
                             .contains(item.package(), item.kind().as_ref())
                     });
-                    let mut source = None;
-                    for candidate in candidates {
-                        if candidate
-                            .id
-                            .source
-                            .satisfies_requirement_source(&requirement.source, root)?
-                        {
-                            source = Some(candidate.id.source.clone());
-                            break;
-                        }
-                    }
                     let pin = ScopedIndexPin {
-                        source,
+                        source: Self::matching_index(candidates, &requirement.source, root)?,
                         marker: if conflict.is_some() {
                             requirement_marker
                         } else {
                             requirement.marker.without_extras()
                         },
-                        in_conflict: conflict.is_some(),
+                        check_marker: conflict.is_some(),
                         production,
                     };
                     indexes.pins.entry(requirement.name).or_default().push(pin);
+                } else if !marker_is_unreachable(&self.requires_python, requirement.marker) {
+                    indexes.pins.entry(requirement.name).or_default();
                 }
                 continue;
             }
             if requirement_marker.is_false() {
+                // Lookahead evaluates the requested extras together, so it can reach
+                // a provider that no individual extra in the lock activates.
+                let marker = requirement.marker.simplify_not_extras_with(|extra| {
+                    package_markers.get_extra(&package.id, extra).is_none()
+                });
+                if !marker.is_false()
+                    && !self.source_is_reachable(
+                        &requirement,
+                        &requirement.extras,
+                        package_markers,
+                        root,
+                    )?
+                {
+                    indexes.missing_provider = true;
+                }
                 continue;
             }
 
@@ -5901,6 +5942,77 @@ impl Lock {
         Ok(changes)
     }
 
+    /// Find local index providers hidden by flattening recursive extras.
+    /// Lookahead checks each request separately, so it can follow dependencies
+    /// even when their Python markers are disjoint.
+    fn collect_recursive_providers<'lock>(
+        &self,
+        package: &'lock Package,
+        version: &Version,
+        requirements: &[Requirement],
+        markers: &PackageMarkers<'_>,
+        modifiers: &DependencyModifiers,
+        providers: &mut RecursiveProviders<'lock>,
+    ) {
+        if !requirements.iter().any(|requirement| {
+            matches!(requirement.source, RequirementSource::Directory { .. })
+                && self.packages_for_name(&requirement.name).is_empty()
+        }) {
+            return;
+        }
+
+        // A scoped override can redirect the self-reference away from this tree.
+        if modifiers
+            .scoped_overrides_for(&package.id.name, version)
+            .any(|requirement| requirement.name == package.id.name)
+        {
+            return;
+        }
+
+        let scope = DependencyModifierScope::Package(&package.id.name, version);
+        let mut requests = Vec::new();
+        for request in modifiers.apply(scope, requirements) {
+            if request.name != package.id.name || request.extras.is_empty() {
+                continue;
+            }
+
+            // The lock records extras individually. Require a match that holds
+            // even if other extras were requested alongside this one.
+            let marker = request.marker.only_extras();
+            if marker.is_true()
+                || package.optional_dependencies.keys().any(|extra| {
+                    markers.get_extra(&package.id, extra).is_some()
+                        && marker
+                            .simplify_extras(std::slice::from_ref(extra))
+                            .is_true()
+                })
+            {
+                requests.push(request);
+            }
+        }
+        if requests.is_empty() {
+            return;
+        }
+
+        for provider in modifiers.apply(scope, requirements) {
+            let RequirementSource::Directory { install_path, .. } = &provider.source else {
+                continue;
+            };
+            if self.packages_for_name(&provider.name).is_empty()
+                && requests
+                    .iter()
+                    .any(|request| provider.evaluate_markers(None, &request.extras))
+            {
+                let key = (
+                    provider.name.clone(),
+                    install_path.clone(),
+                    provider.extras.clone(),
+                );
+                providers.insert(key, package);
+            }
+        }
+    }
+
     /// Collect reachable direct sources without trusting stale locked edges.
     async fn collect_dependency_sources<Context: BuildContext>(
         &self,
@@ -5920,6 +6032,7 @@ impl Lock {
         source_tree_metadata: &mut FxHashMap<PackageId, Option<SourceTreeRequiresDist>>,
     ) -> Result<DependencySources<'_>, LockError> {
         let mut indexes = DependencyIndexes {
+            no_sources: database.sources().clone(),
             implicit: locations.map(|locations| {
                 locations
                     .indexes()
@@ -6043,7 +6156,7 @@ impl Lock {
             .iter()
             .filter(|constraint| !matches!(constraint.source, RequirementSource::Registry { .. }))
         {
-            if self.source_is_reachable(constraint, &reachability.package_markers, root)? {
+            if self.source_is_reachable(constraint, &[], &reachability.package_markers, root)? {
                 pending_sources.push(constraint.clone());
             } else {
                 inactive_constraints.push(constraint.clone());
@@ -6064,7 +6177,7 @@ impl Lock {
                 root,
                 &self.requires_python,
             )?;
-            if !self.source_is_reachable(&requirement, &reachability.package_markers, root)? {
+            if !self.source_is_reachable(&requirement, &[], &reachability.package_markers, root)? {
                 continue;
             }
             requirement.marker = requirement.marker.only_extras();
@@ -6083,6 +6196,7 @@ impl Lock {
             .iter()
             .filter(|package| self.is_workspace_package(package))
             .collect::<Vec<_>>();
+        let mut recursive_providers = RecursiveProviders::new();
         let mut visited_packages = FxHashSet::default();
 
         loop {
@@ -6175,6 +6289,7 @@ impl Lock {
                         .any(|package| package.name == candidate.name)
                         && self.source_is_reachable(
                             candidate,
+                            &[],
                             &reachability.package_markers,
                             root,
                         )?
@@ -6236,11 +6351,18 @@ impl Lock {
                 )
                 .await?
             {
-                (
-                    version.or_else(|| package.id.version.clone()),
-                    metadata.requires_dist,
-                    metadata.dependency_groups,
-                )
+                let version = version.or_else(|| package.id.version.clone());
+                if let Some(version) = &version {
+                    self.collect_recursive_providers(
+                        package,
+                        version,
+                        &metadata.requires_dist,
+                        &reachability.package_markers,
+                        dependency_modifiers,
+                        &mut recursive_providers,
+                    );
+                }
+                (version, metadata.requires_dist, metadata.dependency_groups)
             } else if matches!(package.id.source, Source::Path(..))
                 || package.id.source.is_source_tree()
             {
@@ -6316,18 +6438,32 @@ impl Lock {
 
         // A projectless group or constraint adds no new index choice if a package
         // pin already selects the same index under the same marker without a conflict.
-        for requirement in source_requirements
+        // Lookahead can follow a direct source constraint to an index pin even
+        // when normalization drops the constraint, so check the originals too.
+        for requirement in source_candidates
             .iter()
             .chain(root_requirements.iter().map(Cow::as_ref))
+            .chain(dependency_modifiers.global_overrides())
+            .chain(constraints.iter().filter(|requirement| {
+                !matches!(requirement.source, RequirementSource::Registry { .. })
+            }))
         {
-            if let RequirementSource::Registry { index: Some(_), .. } = &requirement.source
-                && let Some(pins) = indexes.pins.get_mut(&requirement.name)
-                && !requirement.marker.for_dependency_extra(None).is_false()
-                && self.source_is_reachable(requirement, markers, root)?
-            {
+            if let RequirementSource::Registry { index, .. } = &requirement.source {
+                if index.is_none()
+                    || marker_is_unreachable(
+                        &self.requires_python,
+                        requirement.marker.for_dependency_extra(None),
+                    )
+                {
+                    continue;
+                }
+                let pins = indexes.pins.entry(requirement.name.clone()).or_default();
+                if pins.is_empty() || !self.source_is_reachable(requirement, &[], markers, root)? {
+                    continue;
+                }
                 let mut covered = false;
                 for pin in pins.iter() {
-                    if !pin.in_conflict
+                    if !pin.check_marker
                         && pin.marker == requirement.marker
                         && let Some(source) = &pin.source
                         && source.satisfies_requirement_source(&requirement.source, root)?
@@ -6339,6 +6475,68 @@ impl Lock {
                 if !covered {
                     // Keep the empty entry so the checker defers to package markers.
                     pins.clear();
+                }
+            } else if !self.source_is_reachable(requirement, &requirement.extras, markers, root)? {
+                indexes.missing_provider = true;
+            }
+        }
+
+        // A recursive extra alone cannot prove that a pin still exists. Read
+        // the omitted provider's static declarations only if a locked registry
+        // needs a pin. Never build or fetch the provider during this check.
+        let mut missing = FxHashSet::default();
+        if !recursive_providers.is_empty()
+            && !indexes.missing_provider
+            && let Some(implicit) = &indexes.implicit
+        {
+            for package in &self.packages {
+                if matches!(package.id.source, Source::Registry(_))
+                    && !implicit.contains(&package.id.source)
+                    && !indexes.pins.contains_key(&package.id.name)
+                    && !indexes.no_sources.for_package(&package.id.name)
+                {
+                    missing.insert(&package.id.name);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            for ((provider, install_path, extras), package) in recursive_providers {
+                if dependency_metadata.get(&provider, None).is_some() {
+                    continue;
+                }
+                let Ok(Some(tree)) =
+                    Self::source_tree_requires_dist(&install_path, root, package, database).await
+                else {
+                    continue;
+                };
+                if tree.metadata.name != provider {
+                    continue;
+                }
+                let Some(version) = &tree.version else {
+                    continue;
+                };
+                let scope = DependencyModifierScope::Package(&provider, version);
+                for pin in dependency_modifiers.apply(scope, tree.metadata.requires_dist.iter()) {
+                    if let RequirementSource::Registry { index: Some(_), .. } = &pin.source
+                        && missing.contains(&pin.name)
+                        && pin.evaluate_markers(None, &extras)
+                    {
+                        // Lookahead applies a provider's pin across dependency sections.
+                        // Check its coverage even if the lock has no fallback yet.
+                        let candidates = self.packages_for_name(&pin.name);
+                        let marker = pin.marker.without_extras();
+                        let scoped = ScopedIndexPin {
+                            source: Self::matching_index(candidates, &pin.source, root)?,
+                            marker: self.requires_python.simplify_markers(marker),
+                            check_marker: true,
+                            production: false,
+                        };
+                        indexes
+                            .pins
+                            .entry(pin.name.clone())
+                            .or_default()
+                            .push(scoped);
+                    }
                 }
             }
         }
