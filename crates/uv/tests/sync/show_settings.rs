@@ -21,7 +21,7 @@ fn add_shared_args(mut command: Command) -> Command {
         .env(EnvVars::UV_CONCURRENT_CACHE_READS, "2")
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
         .env(EnvVars::UV_SYSTEM_CERTS, "0")
-        .env_remove(EnvVars::UV_BUNDLED_CERTS)
+        .env(EnvVars::UV_BUNDLED_CERTS, "1")
         .env_remove(EnvVars::UV_PYTHON_DOWNLOADS);
 
     if cfg!(unix) {
@@ -4141,6 +4141,7 @@ fn preview_features() {
     +            ProxyIndex,
     +            PypiAttestations,
     +            SystemCertsDefault,
+    +            ExplicitBundledCerts,
     +        ],
          },
          python_preference: Managed,
@@ -5031,7 +5032,8 @@ fn system_certs_command(context: &TestContext) -> Command {
     let mut command = add_shared_args(context.command());
     command
         .args(["cache", "dir", "--show-settings"])
-        .env_remove(EnvVars::UV_SYSTEM_CERTS);
+        .env_remove(EnvVars::UV_SYSTEM_CERTS)
+        .env_remove(EnvVars::UV_BUNDLED_CERTS);
     command
 }
 
@@ -5211,6 +5213,85 @@ fn system_certs_default_preview_feature() -> anyhow::Result<()> {
         .write_str("system-certs = false\n")?;
     diff_uv_snapshot!(context.filters(), &disabled, preview(), @"");
     Ok(())
+}
+
+#[test]
+fn explicit_bundled_certs_preview_feature() -> anyhow::Result<()> {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let preview = || {
+        let mut command = system_certs_command(&context);
+        command.args(["--preview-features", "explicit-bundled-certs"]);
+        command
+    };
+
+    // Without explicit settings, the platform default still applies.
+    let mut expected = preview();
+    if cfg!(any(target_os = "macos", windows)) {
+        expected
+            .arg("--system-certs")
+            .env(EnvVars::UV_BUNDLED_CERTS, "0");
+    } else {
+        expected
+            .arg("--no-system-certs")
+            .env(EnvVars::UV_BUNDLED_CERTS, "1");
+    }
+    let baseline = capture_uv_snapshot!(context.filters(), &mut expected);
+    diff_uv_snapshot!(context.filters(), &baseline, preview(), @"");
+
+    let disabled = capture_uv_snapshot!(context.filters(), preview().arg("--no-system-certs"));
+    diff_uv_snapshot!(context.filters(), &disabled, preview()
+        .arg("--no-system-certs")
+        .env(EnvVars::UV_BUNDLED_CERTS, "1"), @"
+    ...
+             connectivity: Online,
+             offline: Disabled,
+             system_certs: false,
+    -        bundled_certs: false,
+    +        bundled_certs: true,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+             https_proxy: None,
+    ...
+    ");
+
+    diff_uv_snapshot!(
+        context.filters(),
+        &disabled,
+        preview().env(EnvVars::UV_SYSTEM_CERTS, "false"),
+        @""
+    );
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str("system-certs = false\n")?;
+    diff_uv_snapshot!(context.filters(), &disabled, preview(), @"");
+    Ok(())
+}
+
+/// Enabling all previews changes the Linux default and makes disabling system trust explicit.
+#[cfg(target_os = "linux")]
+#[test]
+fn system_certs_all_previews() {
+    let context = uv_test::test_context_with_versions!(&[]);
+    let baseline = capture_uv_snapshot!(
+        context.filters(),
+        system_certs_command(&context).arg("--preview")
+    );
+
+    diff_uv_snapshot!(context.filters(), &baseline, system_certs_command(&context)
+        .arg("--preview")
+        .arg("--no-system-certs"), @"
+    ...
+         network_settings: NetworkSettings {
+             connectivity: Online,
+             offline: Disabled,
+    -        system_certs: true,
+    +        system_certs: false,
+             bundled_certs: false,
+             custom_certificates: [CERTIFICATES],
+             http_proxy: None,
+    ...
+    ");
 }
 
 /// Bundled roots can be enabled or disabled independently of system roots.
