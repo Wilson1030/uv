@@ -2111,10 +2111,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             return None;
         }
 
-        let source_conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.as_ref(),
-            _ => None,
-        };
+        let source_conflict = requirement.source.index_selector();
         let requested_conflicts = requirement
             .extras
             .iter()
@@ -5752,7 +5749,9 @@ impl Lock {
             }
 
             if let RequirementSource::Registry {
-                index, conflict, ..
+                index,
+                conflict: selector,
+                ..
             } = &requirement.source
             {
                 // Git metadata retains the original index pin even if sources
@@ -5765,19 +5764,19 @@ impl Lock {
                 }
                 let requirement_marker = self.requires_python.simplify_markers(requirement_marker);
                 let candidates = self.packages_for_name(&requirement.name);
-                let pin_group = conflict.as_ref().filter(|item| item.group().is_some());
-                let in_conflict = conflict.as_ref().is_some_and(|item| {
+                let pin_group = selector.as_ref().filter(|item| item.group().is_some());
+                let in_conflict = selector.as_ref().is_some_and(|item| {
                     self.conflicts
                         .contains(item.package(), item.kind().as_ref())
                 });
-                let unscoped = group.is_none() && conflict.is_none();
+                let unscoped = group.is_none() && selector.is_none();
                 let environment = requirement.marker.without_extras();
                 // A workspace package's locked index can come from lookahead, which
                 // requests all of that package's extras together. Keep pins that apply
                 // to the joint request even if no individual extra selects them.
                 // Group lookahead requests no extras.
                 let joint_extra_pin = (unscoped
-                    || (!in_conflict && conflict.as_ref().and_then(ConflictItem::extra).is_some()))
+                    || (!in_conflict && selector.as_ref().and_then(ConflictItem::extra).is_some()))
                     && self.is_workspace_package(package)
                     && requirement.marker != environment
                     && !self
@@ -5790,7 +5789,7 @@ impl Lock {
                         .is_false();
                 if joint_extra_pin
                     || (!requirement_marker.is_false()
-                        && (conflict.is_none()
+                        && (selector.is_none()
                             || pin_group.is_some()
                             || (in_conflict && !environment.is_true())
                             || Self::has_source_forks(candidates)))
@@ -5805,7 +5804,7 @@ impl Lock {
                         },
                         check_marker: in_conflict,
                         production,
-                        selector: conflict.clone(),
+                        selector: selector.clone(),
                     };
                     indexes.pins.entry(requirement.name).or_default().push(pin);
                 } else if !marker_is_unreachable(&self.requires_python, requirement.marker) {
