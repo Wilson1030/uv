@@ -5020,9 +5020,9 @@ fn offline_env_false_overrides_config() -> anyhow::Result<()> {
 }
 
 fn system_certs_command(context: &TestContext) -> Command {
-    let mut command = add_shared_args(context.version());
+    let mut command = add_shared_args(context.command());
     command
-        .arg("--show-settings")
+        .args(["cache", "dir", "--show-settings"])
         .env_remove(EnvVars::UV_SYSTEM_CERTS);
     command
 }
