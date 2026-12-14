@@ -22,10 +22,10 @@ use uv_configuration::{
     ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, ExportFormat, ExtrasSpecification,
     ForkStrategy, GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind, InitProjectKind,
     InstallOptions, KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild,
-    NoSources, Override, PackageOverride, PipCompileFormat, Prerelease, ProjectBuildBackend,
-    ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion, RequirementsInput,
-    ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost, TrustedPublishing, Upgrade,
-    VersionControlSystem,
+    NoSources, Override, PackageNameSpecifier, PackageOverride, PipCompileFormat, Prerelease,
+    ProjectBuildBackend, ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion,
+    RequirementsInput, ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost,
+    TrustedPublishing, Upgrade, VersionControlSystem,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExcludeNewerOverride, ExtraBuildVariables, Index,
@@ -4373,6 +4373,35 @@ fn resolve_pip_build_hash_checking(
     )
 }
 
+/// Determine which packages `uv pip` must install from source based on the command line,
+/// environment, and configuration.
+///
+/// A `:none:` in `[pip]` can clear packages selected by `--no-binary` or `UV_NO_BINARY_PACKAGE`.
+/// Process these specifiers in order before applying the top-level policy.
+fn resolve_pip_no_binary(
+    args: Option<Vec<PackageNameSpecifier>>,
+    env_no_binary: Option<bool>,
+    env_no_binary_package: Option<Vec<PackageName>>,
+    pip: Option<Vec<PackageNameSpecifier>>,
+    top_level: NoBinary,
+) -> NoBinary {
+    match env_no_binary {
+        Some(true) if args.is_none() => NoBinary::All,
+        Some(false) => NoBinary::from_pip_args(args.unwrap_or_default()),
+        None | Some(true) => {
+            let specifiers = args.or_else(|| {
+                env_no_binary_package.map(|packages| {
+                    packages
+                        .into_iter()
+                        .map(PackageNameSpecifier::Package)
+                        .collect()
+                })
+            });
+            NoBinary::from_pip_args(specifiers.combine(pip).unwrap_or_default()).combine(top_level)
+        }
+    }
+}
+
 /// Return the indexes from the effective filesystem configuration.
 fn configured_indexes(filesystem: Option<&FilesystemOptions>) -> &[Index] {
     filesystem
@@ -4896,11 +4925,16 @@ impl PipSettings {
             ))
             .unwrap_or_default(),
             build_options: BuildOptions::new(
-                NoBinary::from_pip_args(args.no_binary.combine(no_binary).unwrap_or_default())
-                    .combine(NoBinary::from_args(
+                resolve_pip_no_binary(
+                    args.no_binary,
+                    environment.no_binary.value,
+                    environment.no_binary_package,
+                    no_binary,
+                    NoBinary::from_args(
                         top_level_no_binary,
                         top_level_no_binary_package.unwrap_or_default(),
-                    )),
+                    ),
+                ),
                 NoBuild::from_pip_args(
                     args.only_binary.combine(only_binary).unwrap_or_default(),
                     args.no_build.combine(no_build).unwrap_or_default(),

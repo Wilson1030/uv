@@ -4286,71 +4286,53 @@ fn install_no_binary_comma_separated() {
 }
 
 /// Disable binaries with an environment variable
-/// TODO(zanieb): This is not yet implemented
 #[test]
 fn install_no_binary_env() {
     let context = uv_test::test_context!("3.12");
 
-    let mut command = context.pip_install();
-    command.arg("anyio").env(EnvVars::UV_NO_BINARY, "1");
-    uv_snapshot!(
-        command,
-        @"
-    exit_code: 0 (success)
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("ok")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .env(EnvVars::UV_NO_BINARY, "1"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     + anyio==4.3.0
-     + idna==3.6
-     + sniffio==1.3.1
-    "
-    );
+    error: No solution found when resolving dependencies
+      cause: Because all versions of ok have no source distribution and you require ok, we can conclude that your requirements are unsatisfiable.
 
-    let mut command = context.pip_install();
-    command
+    hint: A source distribution is required for `ok` because using pre-built wheels is disabled for all packages (i.e., with `--no-binary`)
+    ");
+
+    uv_snapshot!(context.filters(), context.pip_install()
         .arg("anyio")
-        .arg("--reinstall")
-        .env(EnvVars::UV_NO_BINARY, "anyio");
-    uv_snapshot!(
-        command,
-        @"
+        .env(EnvVars::UV_NO_BINARY, "anyio"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_NO_BINARY` with invalid value `anyio`: expected a boolish value
+    ");
+}
+
+/// Only `tqdm` should skip its newer wheel. `ok` is available only as a wheel.
+#[test]
+fn install_no_binary_package_env() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["tqdm", "ok"])
+        .arg("--dry-run")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "tqdm"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Uninstalled 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     ~ anyio==4.3.0
-     ~ idna==3.6
-     ~ sniffio==1.3.1
-    "
-    );
-
-    context.assert_command("import anyio").success();
-
-    let mut command = context.pip_install();
-    command
-        .arg("anyio")
-        .arg("--reinstall")
-        .arg("idna")
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "idna");
-    uv_snapshot!(
-        command,
-        @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Uninstalled 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     ~ anyio==4.3.0
-     ~ idna==3.6
-     ~ sniffio==1.3.1
-    "
-    );
-
-    context.assert_command("import idna").success();
+    Resolved 2 packages in [TIME]
+    Would download 2 packages
+    Would install 2 packages
+     + ok==2.0.0
+     + tqdm==999.0.0
+    ");
 }
 
 /// Overlapping usage of `--no-binary` and `--only-binary`

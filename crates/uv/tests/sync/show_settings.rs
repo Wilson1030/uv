@@ -5621,6 +5621,46 @@ fn build_isolation_override() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The CLI or environment package list extends both the pip and top-level configuration.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Configuration tests are not yet supported on Windows"
+)]
+fn pip_no_binary_package_env() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let expected = capture_uv_snapshot!(
+        context.filters(),
+        add_shared_args(context.pip_install())
+            .arg("anyio")
+            .arg("--show-settings")
+            .arg("--no-binary")
+            .arg("anyio,sniffio,idna")
+    );
+
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(indoc::indoc! {r#"
+        no-binary-package = ["idna"]
+
+        [pip]
+        no-binary = ["sniffio"]
+    "#})?;
+
+    diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
+        .arg("anyio")
+        .arg("--show-settings")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "anyio"), @"");
+
+    diff_uv_snapshot!(context.filters(), &expected, add_shared_args(context.pip_install())
+        .arg("anyio")
+        .arg("--show-settings")
+        .arg("--no-binary")
+        .arg("anyio")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "trio"), @"");
+
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     windows,

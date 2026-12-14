@@ -939,6 +939,7 @@ pub struct EnvironmentOptions {
     pub overrides: Option<Vec<RequirementsInput>>,
     pub excludes: Option<Vec<RequirementsInput>>,
     pub build_constraints: Option<Vec<RequirementsInput>>,
+    pub no_binary: EnvFlag,
     pub no_binary_package: Option<Vec<PackageName>>,
     pub no_build_package: Option<Vec<PackageName>>,
     pub no_sources_package: Option<Vec<PackageName>>,
@@ -1099,6 +1100,7 @@ impl EnvironmentOptions {
             overrides: parse_path_list_environment_variable(EnvVars::UV_OVERRIDE)?,
             excludes: parse_path_list_environment_variable(EnvVars::UV_EXCLUDE)?,
             build_constraints: parse_path_list_environment_variable(EnvVars::UV_BUILD_CONSTRAINT)?,
+            no_binary: EnvFlag::new(EnvVars::UV_NO_BINARY)?,
             no_binary_package: parse_name_list_environment_variable(EnvVars::UV_NO_BINARY_PACKAGE)?,
             no_build_package: parse_name_list_environment_variable(EnvVars::UV_NO_BUILD_PACKAGE)?,
             no_sources_package: parse_name_list_environment_variable(
